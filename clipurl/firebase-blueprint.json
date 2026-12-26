@@ -1,0 +1,238 @@
+{
+  "entities": {
+    "Clip": {
+      "title": "Clipboard Item",
+      "description": "A clipboard record addressed by a custom predefined URL slug, containing text, code, markdown, or references to attached files, images, and links.",
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string",
+          "description": "URL-safe predefined slug matching the document ID.",
+          "maxLength": 48,
+          "pattern": "^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the clip owner.",
+          "maxLength": 128
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Optional display name of the clip owner.",
+          "maxLength": 100
+        },
+        "title": {
+          "type": "string",
+          "description": "Optional human-readable title for the clipboard.",
+          "maxLength": 140
+        },
+        "text": {
+          "type": "string",
+          "description": "Main clipboard text, code, markdown, or notes content.",
+          "maxLength": 400000
+        },
+        "contentMode": {
+          "type": "string",
+          "description": "Presentation mode for the text body.",
+          "enum": ["text", "code", "markdown", "links"]
+        },
+        "codeLanguage": {
+          "type": "string",
+          "description": "Optional language identifier when contentMode is code.",
+          "maxLength": 32
+        },
+        "fileIds": {
+          "type": "array",
+          "description": "Ordered list of clipFiles document IDs attached to this clip (max 10)."
+        },
+        "attachmentCount": {
+          "type": "number",
+          "description": "Total number of attached files, images, and saved links (0-10)."
+        },
+        "totalBytes": {
+          "type": "number",
+          "description": "Approximate total size in bytes across text and attached files."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "When true, anyone with the exact predefined URL slug can view and download this clip."
+        },
+        "expiresAt": {
+          "type": "timestamp",
+          "description": "Optional expiration timestamp; null means the clip does not expire."
+        },
+        "createdAt": {
+          "type": "timestamp",
+          "description": "Server timestamp when the clip was first created."
+        },
+        "updatedAt": {
+          "type": "timestamp",
+          "description": "Server timestamp when the clip was last modified."
+        }
+      },
+      "required": [
+        "slug",
+        "ownerId",
+        "ownerName",
+        "title",
+        "text",
+        "contentMode",
+        "codeLanguage",
+        "fileIds",
+        "attachmentCount",
+        "totalBytes",
+        "isPublic",
+        "expiresAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ClipFile": {
+      "title": "Clipboard Attachment Metadata",
+      "description": "Metadata for an image, binary file, audio/video clip, or saved URL attached to a parent clip.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Document ID matching clipFiles/{fileId}.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]{4,64}$"
+        },
+        "clipSlug": {
+          "type": "string",
+          "description": "Slug of the parent clip document.",
+          "maxLength": 48,
+          "pattern": "^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner, matching the parent clip.",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "description": "Original filename or link label.",
+          "maxLength": 200
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "MIME type of the attachment (or text/uri-list for links).",
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "description": "High-level attachment category.",
+          "enum": ["image", "file", "audio", "video", "link"]
+        },
+        "sizeBytes": {
+          "type": "number",
+          "description": "Original file size in bytes (0 to 4194304)."
+        },
+        "chunkCount": {
+          "type": "number",
+          "description": "Number of base64 chunk documents stored in clipChunks (0 for links, 1-14 for files)."
+        },
+        "externalUrl": {
+          "type": "string",
+          "description": "HTTP(S) URL for link items; empty string for uploaded files.",
+          "maxLength": 2000
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Visibility synced with the parent clip."
+        },
+        "expiresAt": {
+          "type": "timestamp",
+          "description": "Expiration synced with the parent clip; null means never expires."
+        },
+        "createdAt": {
+          "type": "timestamp",
+          "description": "Server timestamp when the attachment was created."
+        }
+      },
+      "required": [
+        "id",
+        "clipSlug",
+        "ownerId",
+        "name",
+        "mimeType",
+        "category",
+        "sizeBytes",
+        "chunkCount",
+        "externalUrl",
+        "isPublic",
+        "expiresAt",
+        "createdAt"
+      ]
+    },
+    "ClipChunk": {
+      "title": "Clipboard File Chunk",
+      "description": "A single base64-encoded chunk of an uploaded file or image stored deterministically as {fileId}_{index}.",
+      "type": "object",
+      "properties": {
+        "fileId": {
+          "type": "string",
+          "description": "Parent clipFiles document ID.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]{4,64}$"
+        },
+        "clipSlug": {
+          "type": "string",
+          "description": "Parent clips document slug.",
+          "maxLength": 48,
+          "pattern": "^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "maxLength": 128
+        },
+        "index": {
+          "type": "number",
+          "description": "Zero-based chunk index (0-13)."
+        },
+        "data": {
+          "type": "string",
+          "description": "Base64-encoded slice of file bytes (max 480000 characters).",
+          "maxLength": 480000
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Visibility synced with the parent clip."
+        },
+        "expiresAt": {
+          "type": "timestamp",
+          "description": "Expiration synced with the parent clip; null means never expires."
+        },
+        "createdAt": {
+          "type": "timestamp",
+          "description": "Server timestamp when the chunk was created."
+        }
+      },
+      "required": [
+        "fileId",
+        "clipSlug",
+        "ownerId",
+        "index",
+        "data",
+        "isPublic",
+        "expiresAt",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/clips/{slug}": {
+      "schema": "Clip",
+      "description": "Primary clipboard entries addressed by custom predefined URL slug. Public non-expired clips allow exact-ID get only; list is restricted to the signed-in owner."
+    },
+    "/clipFiles/{fileId}": {
+      "schema": "ClipFile",
+      "description": "Attachment metadata referenced by parent clip fileIds. Public non-expired entries allow exact-ID get only; list is restricted to the signed-in owner."
+    },
+    "/clipChunks/{chunkId}": {
+      "schema": "ClipChunk",
+      "description": "Base64 file chunks addressed deterministically by {fileId}_{index}. Public non-expired chunks allow exact-ID get only; list is restricted to the signed-in owner."
+    }
+  }
+}

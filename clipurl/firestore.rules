@@ -1,0 +1,310 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection clips (ID: URL-safe slug, 3-48 chars, reserved slugs disallowed)
+//   Fields:
+//     slug: string (required, immutable, matches doc ID, ^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$)
+//     ownerId: string (required, immutable, equals request.auth.uid on create, size <= 128)
+//     ownerName: string (required, display-only, size <= 100)
+//     title: string (required, size <= 140)
+//     text: string (required, size <= 400000 code points; Firestore 1 MiB doc limit bounds bytes)
+//     contentMode: string (required, one of: text, code, markdown, links)
+//     codeLanguage: string (required, one of CODE_LANGUAGES allow-list)
+//     fileIds: list of valid fileId strings (required, size <= 10, unique, each owned by ownerId, matching slug, isPublic, expiresAt)
+//     attachmentCount: int (required, equals fileIds.size(), 0-10)
+//     totalBytes: int (required, approximate total bytes, 0-42400000)
+//     isPublic: bool (required)
+//     expiresAt: timestamp or null (required; > request.time on create when non-null; update may set past timestamp to expire immediately)
+//     createdAt: timestamp (required, immutable, equals request.time on create)
+//     updatedAt: timestamp (required, equals request.time on create/update)
+//
+// - Collection clipFiles (ID: fileId, 12-64 chars, ^[a-zA-Z0-9_-]{12,64}$)
+//   Fields:
+//     id: string (required, immutable, matches doc ID)
+//     clipSlug: string (required, immutable, must reference an existing clips/{clipSlug} owned by caller)
+//     ownerId: string (required, immutable, equals request.auth.uid on create, size <= 128)
+//     name: string (required, size <= 200)
+//     mimeType: string (required, MIME format regex, size <= 120)
+//     category: string (required, one of: image, file, audio, video, link)
+//     sizeBytes: int (required, 0-4194304; 0 for links)
+//     chunkCount: int (required, 0 for links, 1-14 for files matching ceil(sizeBytes / 337500))
+//     externalUrl: string (required, valid http/https URL with non-empty host <= 2000 for links, '' for files)
+//     isPublic: bool (required, must match parent clips/{clipSlug}.isPublic via getAfter)
+//     expiresAt: timestamp or null (required, must match parent clips/{clipSlug}.expiresAt via getAfter)
+//     createdAt: timestamp (required, immutable, equals request.time on create)
+//
+// - Collection clipChunks (ID: deterministic "{fileId}_{index}")
+//   Fields:
+//     fileId: string (required, immutable, must reference existing clipFiles/{fileId} owned by caller)
+//     clipSlug: string (required, immutable, matches parent clipFiles/{fileId}.clipSlug and clips/{clipSlug})
+//     ownerId: string (required, immutable, equals request.auth.uid on create, size <= 128)
+//     index: int (required, immutable, 0 <= index < parent clipFiles/{fileId}.chunkCount, max 13)
+//     data: string (required, immutable, base64 slice, size <= 480000; regex omitted to avoid CEL 450KB limit)
+//     isPublic: bool (required, must match parent clips/{clipSlug}.isPublic via getAfter)
+//     expiresAt: timestamp or null (required, must match parent clips/{clipSlug}.expiresAt via getAfter)
+//     createdAt: timestamp (required, immutable, equals request.time on create)
+//
+// Access Matrix:
+// - clips/{slug}:
+//     get: anyone if exists, isPublic == true, and not expired; or owner (missing docs fail closed)
+//     list: signed-in owner only (where ownerId == request.auth.uid)
+//     create: signed-in owner with strict schema, future/null expiresAt, and owned matching fileIds
+//     update: owner only; slug, ownerId, createdAt immutable; updatedAt == request.time; fileIds must match isPublic/expiresAt
+//     delete: owner only
+// - clipFiles/{fileId}:
+//     get: anyone if exists, child & parent clip are public and non-expired, AND fileId is in parent clip.fileIds; or owner
+//     list: signed-in owner only (where ownerId == request.auth.uid)
+//     create: signed-in owner; parent clips/{clipSlug} must exist & match ownerId/isPublic/expiresAt
+//     update: owner only; only isPublic and expiresAt may change, matching parent clips/{clipSlug} via getAfter
+//     delete: owner only
+// - clipChunks/{chunkId}:
+//     get: anyone if exists, child & parent clip are public and non-expired, AND fileId is in parent clip.fileIds; or owner
+//     list: signed-in owner only (where ownerId == request.auth.uid)
+//     create: signed-in owner; chunkId == fileId + "_" + string(index); parent clip & clipFile must exist & match
+//     update: owner only; only isPublic and expiresAt may change, matching parent clips/{clipSlug} via getAfter
+//     delete: owner only
+// - all other paths: denied
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isRecordOwner(data) {
+      return isAuthenticated() && data.ownerId == request.auth.uid;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isNotExpired(data) {
+      return data.expiresAt == null || data.expiresAt > request.time;
+    }
+
+    function isValidSlug(slug) {
+      return slug is string
+        && slug.size() >= 3
+        && slug.size() <= 48
+        && slug.matches("^[a-z0-9][a-z0-9-]{1,46}[a-z0-9]$")
+        && !(slug in ['api', 'raw', 'assets', 'static', 'health', 'admin', 'login', 'signin', 'favicon', 'robots']);
+    }
+
+    function isValidFileId(id) {
+      return id is string
+        && id.size() >= 12
+        && id.size() <= 64
+        && id.matches("^[a-zA-Z0-9_-]{12,64}$");
+    }
+
+    function isValidUrl(url) {
+      return url is string
+        && url.size() >= 10
+        && url.size() <= 2000
+        && url.matches("^https?://[^ \t\r\n/]+(/[^ \t\r\n]*)?$");
+    }
+
+    function isValidMimeType(mime) {
+      return mime is string
+        && mime.size() >= 3
+        && mime.size() <= 120
+        && mime.matches("^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*$");
+    }
+
+    function isValidCodeLanguage(lang) {
+      return lang in [
+        'plaintext', 'javascript', 'typescript', 'python', 'json',
+        'html', 'css', 'bash', 'sql', 'go', 'rust', 'yaml', 'markdown'
+      ];
+    }
+
+    function isParentClipPublicAndActive(slug, fileId) {
+      return exists(/databases/$(database)/documents/clips/$(slug))
+        && get(/databases/$(database)/documents/clips/$(slug)).data.isPublic == true
+        && isNotExpired(get(/databases/$(database)/documents/clips/$(slug)).data)
+        && fileId in get(/databases/$(database)/documents/clips/$(slug)).data.fileIds;
+    }
+
+    function parentClipMatches(slug, data) {
+      return existsAfter(/databases/$(database)/documents/clips/$(slug))
+        && getAfter(/databases/$(database)/documents/clips/$(slug)).data.ownerId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/clips/$(slug)).data.isPublic == data.isPublic
+        && getAfter(/databases/$(database)/documents/clips/$(slug)).data.expiresAt == data.expiresAt;
+    }
+
+    function parentFileMatchesChunk(data) {
+      return existsAfter(/databases/$(database)/documents/clipFiles/$(data.fileId))
+        && getAfter(/databases/$(database)/documents/clipFiles/$(data.fileId)).data.ownerId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/clipFiles/$(data.fileId)).data.clipSlug == data.clipSlug
+        && data.index < getAfter(/databases/$(database)/documents/clipFiles/$(data.fileId)).data.chunkCount;
+    }
+
+    function isValidFileIdAt(list, i, slug, isPublic, expiresAt) {
+      return i >= list.size()
+        || (isValidFileId(list[i])
+          && existsAfter(/databases/$(database)/documents/clipFiles/$(list[i]))
+          && getAfter(/databases/$(database)/documents/clipFiles/$(list[i])).data.ownerId == request.auth.uid
+          && getAfter(/databases/$(database)/documents/clipFiles/$(list[i])).data.clipSlug == slug
+          && getAfter(/databases/$(database)/documents/clipFiles/$(list[i])).data.isPublic == isPublic
+          && getAfter(/databases/$(database)/documents/clipFiles/$(list[i])).data.expiresAt == expiresAt);
+    }
+
+    function areValidFileIds(list, slug, isPublic, expiresAt) {
+      return list is list
+        && list.size() <= 10
+        && list.toSet().size() == list.size()
+        && isValidFileIdAt(list, 0, slug, isPublic, expiresAt)
+        && isValidFileIdAt(list, 1, slug, isPublic, expiresAt)
+        && isValidFileIdAt(list, 2, slug, isPublic, expiresAt)
+        && isValidFileIdAt(list, 3, slug, isPublic, expiresAt)
+        && isValidFileIdAt(list, 4, slug, isPublic, expiresAt)
+        && isValidFileIdAt(list, 5, slug, isPublic, expiresAt)
+        && isValidFileIdAt(list, 6, slug, isPublic, expiresAt)
+        && isValidFileIdAt(list, 7, slug, isPublic, expiresAt)
+        && isValidFileIdAt(list, 8, slug, isPublic, expiresAt)
+        && isValidFileIdAt(list, 9, slug, isPublic, expiresAt);
+    }
+
+    function isValidClip(data, slug) {
+      return data.keys().hasAll([
+          'slug', 'ownerId', 'ownerName', 'title', 'text',
+          'contentMode', 'codeLanguage', 'fileIds', 'attachmentCount',
+          'totalBytes', 'isPublic', 'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'slug', 'ownerId', 'ownerName', 'title', 'text',
+          'contentMode', 'codeLanguage', 'fileIds', 'attachmentCount',
+          'totalBytes', 'isPublic', 'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidSlug(slug)
+        && data.slug == slug
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.ownerName is string && data.ownerName.size() <= 100
+        && data.title is string && data.title.size() <= 140
+        && data.text is string && data.text.size() <= 400000
+        && data.contentMode in ['text', 'code', 'markdown', 'links']
+        && isValidCodeLanguage(data.codeLanguage)
+        && data.isPublic is bool
+        && (data.expiresAt == null || data.expiresAt is timestamp)
+        && areValidFileIds(data.fileIds, slug, data.isPublic, data.expiresAt)
+        && data.attachmentCount is int && data.attachmentCount == data.fileIds.size()
+        && data.totalBytes is int && data.totalBytes >= 0 && data.totalBytes <= 42400000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClipFile(data, fileId) {
+      return data.keys().hasAll([
+          'id', 'clipSlug', 'ownerId', 'name', 'mimeType', 'category',
+          'sizeBytes', 'chunkCount', 'externalUrl', 'isPublic', 'expiresAt', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'clipSlug', 'ownerId', 'name', 'mimeType', 'category',
+          'sizeBytes', 'chunkCount', 'externalUrl', 'isPublic', 'expiresAt', 'createdAt'
+        ])
+        && isValidFileId(fileId)
+        && data.id == fileId
+        && isValidSlug(data.clipSlug)
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 200
+        && isValidMimeType(data.mimeType)
+        && data.category in ['image', 'file', 'audio', 'video', 'link']
+        && data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 4194304
+        && data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 14
+        && data.externalUrl is string && data.externalUrl.size() <= 2000
+        && ((data.category == 'link' && isValidUrl(data.externalUrl) && data.chunkCount == 0 && data.sizeBytes == 0)
+          || (data.category != 'link' && data.externalUrl == ''
+            && ((data.sizeBytes == 0 && data.chunkCount == 1)
+              || (data.sizeBytes > 0 && data.chunkCount >= 1 && data.chunkCount <= 14
+                && (data.chunkCount - 1) * 337500 < data.sizeBytes
+                && data.sizeBytes <= data.chunkCount * 337500))))
+        && data.isPublic is bool
+        && (data.expiresAt == null || data.expiresAt is timestamp)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidClipChunk(data, chunkId) {
+      return data.keys().hasAll([
+          'fileId', 'clipSlug', 'ownerId', 'index', 'data',
+          'isPublic', 'expiresAt', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'fileId', 'clipSlug', 'ownerId', 'index', 'data',
+          'isPublic', 'expiresAt', 'createdAt'
+        ])
+        && isValidFileId(data.fileId)
+        && isValidSlug(data.clipSlug)
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.index is int && data.index >= 0 && data.index <= 13
+        && chunkId == data.fileId + '_' + string(data.index)
+        && data.data is string && data.data.size() <= 480000
+        && data.isPublic is bool
+        && (data.expiresAt == null || data.expiresAt is timestamp)
+        && data.createdAt is timestamp;
+    }
+
+    match /clips/{slug} {
+      allow get: if resource != null
+        && ((resource.data.isPublic == true
+            && isNotExpired(resource.data)
+            && resource.data.get('maxViews', null) == null)
+          || isRecordOwner(resource.data));
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && isValidClip(request.resource.data, slug)
+        && request.resource.data.ownerId == request.auth.uid
+        && (request.resource.data.expiresAt == null || request.resource.data.expiresAt > request.time)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isRecordOwner(resource.data)
+        && isValidClip(request.resource.data, slug)
+        && areImmutableFieldsUnchanged(['slug', 'ownerId', 'createdAt'])
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isRecordOwner(resource.data);
+    }
+
+    match /clipFiles/{fileId} {
+      allow get: if resource != null
+        && ((resource.data.isPublic == true
+            && isNotExpired(resource.data)
+            && isParentClipPublicAndActive(resource.data.clipSlug, fileId))
+          || isRecordOwner(resource.data));
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && isValidClipFile(request.resource.data, fileId)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && parentClipMatches(request.resource.data.clipSlug, request.resource.data);
+      allow update: if isRecordOwner(resource.data)
+        && isValidClipFile(request.resource.data, fileId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isPublic', 'expiresAt'])
+        && parentClipMatches(resource.data.clipSlug, request.resource.data);
+      allow delete: if isRecordOwner(resource.data);
+    }
+
+    match /clipChunks/{chunkId} {
+      allow get: if resource != null
+        && ((resource.data.isPublic == true
+            && isNotExpired(resource.data)
+            && isParentClipPublicAndActive(resource.data.clipSlug, resource.data.fileId))
+          || isRecordOwner(resource.data));
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && isValidClipChunk(request.resource.data, chunkId)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && parentClipMatches(request.resource.data.clipSlug, request.resource.data)
+        && parentFileMatchesChunk(request.resource.data);
+      allow update: if isRecordOwner(resource.data)
+        && isValidClipChunk(request.resource.data, chunkId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isPublic', 'expiresAt'])
+        && parentClipMatches(resource.data.clipSlug, request.resource.data);
+      allow delete: if isRecordOwner(resource.data);
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
